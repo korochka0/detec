@@ -27,7 +27,7 @@ const Q = new URLSearchParams(location.search);
 const CFG = {
   modelUrl: 'model.onnx?v=1',   // меняйте v=2, v=3... после замены модели (кэш)
   inputSize: 320,               // если не совпадёт с моделью, размер определится автоматически
-  scoreThr: 0.35,
+  scoreThr: 0.75,
   iouThr: 0.45,
   // Порядок должен совпадать с names в data.yaml
   labels: ['car', 'person'],
