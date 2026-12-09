@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Detector</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.all.min.js"></script>
 <style>
   html,body{margin:0;height:100%;background:#000;color:#fff;font:12px monospace;overflow:hidden}
   video,#overlay{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
@@ -24,15 +24,16 @@
 <script>
 // ================== НАСТРОЙКИ ==================
 const CFG = {
-  modelUrl: 'model.onnx?v=1',   // меняйте v=2, v=3... после замены модели (Telegram кэширует)
-  inputSize: 320,               // должно совпадать с imgsz при экспорте
+  modelUrl: 'model.onnx?v=1',   // меняйте v=2, v=3... после замены модели (кэш)
+  inputSize: 320,               // должно совпадать с imgsz при экспорте (320 или 256)
   scoreThr: 0.35,
   iouThr: 0.45,
-  // Подписи классов. Для своей модели замените на свой список, например ['cat','dog']
-  labels: ('car, cop').split(','),
+  // Порядок должен совпадать с names в data.yaml
+  labels: ['car', 'person'],
 };
-// Бэкенд можно сменить без правки кода: добавьте к адресу ?ep=webgl
-const EP = new URLSearchParams(location.search).get('ep') || 'wasm';
+// Бэкенд: по умолчанию webgpu (если есть), иначе wasm.
+// Можно переопределить в адресе: ?ep=webgpu, ?ep=webgl, ?ep=wasm
+const EP = new URLSearchParams(location.search).get('ep') || (navigator.gpu ? 'webgpu' : 'wasm');
 // ===============================================
 
 const tg = window.Telegram?.WebApp; tg?.ready(); tg?.expand();
@@ -42,7 +43,7 @@ const octx = overlay.getContext('2d');
 const hud = document.getElementById('hud');
 const btn = document.getElementById('start');
 
-const st = { backend:'-', bench:0, pre:0, inf:0, post:0, fps:0, maxScore:0, dims:'-', det:0, err:'' };
+const st = { backend:'-', bench:0, pre:0, inf:0, post:0, fps:0, maxScore:0, dims:'-', det:0, err:'', warn:'' };
 window.onerror = (m) => { st.err = String(m); renderHud(); };
 window.onunhandledrejection = (e) => { st.err = String(e.reason?.message || e.reason); renderHud(); };
 
@@ -52,6 +53,7 @@ function renderHud() {
     `pre:${st.pre.toFixed(1)} inf:${st.inf.toFixed(1)} post:${st.post.toFixed(1)} ms | ` +
     `gpu:${!!navigator.gpu} coi:${!!self.crossOriginIsolated}\n` +
     `maxScore:${st.maxScore.toFixed(3)} dims:${st.dims} det:${st.det}` +
+    (st.warn ? `\nЗАМЕЧАНИЕ: ${st.warn}` : '') +
     (st.err ? `\nОШИБКА: ${st.err}` : '');
 }
 
@@ -61,19 +63,19 @@ async function loadModel() {
   ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
   ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
   const tryEps = EP === 'wasm' ? ['wasm'] : [EP, 'wasm'];
+  let lastErr = '';
   for (const ep of tryEps) {
     try {
       hud.textContent = `Загружаю модель (${ep})...`;
       session = await ort.InferenceSession.create(CFG.modelUrl,
         { executionProviders: [ep], graphOptimizationLevel: 'all' });
       st.backend = ep + (ep === 'wasm' ? `x${ort.env.wasm.numThreads}` : '');
+      if (lastErr) st.warn = `не запустился ${lastErr}`;   // например, webgpu не сработал и мы на wasm
       break;
-    } catch (e) { st.err = `${ep}: ${e.message}`; }
+    } catch (e) { lastErr = `${ep}: ${e.message}`; }
   }
-  if (!session) throw new Error('Модель не загрузилась. ' + st.err);
-  st.err = '';
-  // Прогрев и замер
-  const S = CFG.inputSize;
+  if (!session) throw new Error('Модель не загрузилась. ' + lastErr);
+  // Прогрев (компиляция шейдеров) и замер
   const t = new ort.Tensor('float32', new Float32Array(3 * S * S), [1, 3, S, S]);
   await session.run({ [session.inputNames[0]]: t });
   const t0 = performance.now();
@@ -116,7 +118,7 @@ function postprocess(out, m) {
   let cand = [], maxScore = 0;
 
   if (d.length === 3 && d[2] === 6) {
-    // Модель экспортирована с nms=True: [1, K, 6] = x1,y1,x2,y2,score,cls
+    // Экспорт с nms=True: [1, K, 6] = x1,y1,x2,y2,score,cls
     for (let i = 0; i < d[1]; i++) {
       const o = i * 6, s = data[o + 4];
       if (s > maxScore) maxScore = s;
@@ -145,7 +147,7 @@ function postprocess(out, m) {
     if (keep.every(k => k[5] !== c[5] || iou(k, c) < CFG.iouThr)) keep.push(c);
     if (keep.length >= 100) break;
   }
-  // Из координат 320x320 обратно в пиксели видео
+  // Из координат входа модели обратно в пиксели видео
   for (const k of keep) {
     k[0] = Math.max(0, (k[0] - m.dx) / m.r); k[2] = Math.min(m.vw, (k[2] - m.dx) / m.r);
     k[1] = Math.max(0, (k[1] - m.dy) / m.r); k[3] = Math.min(m.vh, (k[3] - m.dy) / m.r);
@@ -155,7 +157,7 @@ function postprocess(out, m) {
 
 // ---------- Рисование ----------
 function draw(dets) {
-  if (overlay.width !== video.videoWidth) {
+  if (overlay.width !== video.videoWidth || overlay.height !== video.videoHeight) {
     overlay.width = video.videoWidth; overlay.height = video.videoHeight;
   }
   octx.clearRect(0, 0, overlay.width, overlay.height);
@@ -173,20 +175,22 @@ function draw(dets) {
 // ---------- Главный цикл ----------
 async function loop() {
   let last = performance.now();
+  const inName = session.inputNames[0];
+  const outName = session.outputNames[0];
   while (true) {
     try {
-      const t0 = performance.now();
-      const meta = preprocess();
-      const t1 = performance.now();
-      const res = await session.run({
-        [session.inputNames[0]]: new ort.Tensor('float32', input, [1, 3, S, S])
-      });
-      const t2 = performance.now();
-      const dets = postprocess(res[session.outputNames[0]], meta);
-      draw(dets);
-      const t3 = performance.now();
-      st.pre = t1 - t0; st.inf = t2 - t1; st.post = t3 - t2; st.det = dets.length;
-      st.fps = 0.9 * st.fps + 0.1 * (1000 / (t3 - last)); last = t3;
+      if (video.videoWidth > 0 && video.readyState >= 2) {
+        const t0 = performance.now();
+        const meta = preprocess();
+        const t1 = performance.now();
+        const res = await session.run({ [inName]: new ort.Tensor('float32', input, [1, 3, S, S]) });
+        const t2 = performance.now();
+        const dets = postprocess(res[outName], meta);
+        draw(dets);
+        const t3 = performance.now();
+        st.pre = t1 - t0; st.inf = t2 - t1; st.post = t3 - t2; st.det = dets.length;
+        st.fps = 0.9 * st.fps + 0.1 * (1000 / (t3 - last)); last = t3;
+      }
     } catch (e) { st.err = e.message; }
     renderHud();
     await new Promise(r => requestAnimationFrame(r));
