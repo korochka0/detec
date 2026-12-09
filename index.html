@@ -33,10 +33,12 @@ const CFG = {
   labels: ['car', 'person'],
   zoom: Math.max(1, +Q.get('zoom') || 1),   // ?zoom=2: модель видит центр кадра, объекты вдвое крупнее
   square: Q.get('square') === '1',          // ?square=1: квадратный вырез без серых полей
+  proxy: Q.get('proxy') === '1',            // ?proxy=1: WASM-инференс в отдельном воркере (реальное
+                                            //  распараллеливание с препроцессингом на главном потоке)
 };
 // Бэкенд: auto = замерить все и взять самый быстрый.
 // Можно задать в адресе: ?ep=wasm, ?ep=webgpu, ?ep=webgl. Потоки: ?threads=1..4
-// Дополнительно: ?size=256, ?zoom=2, ?square=1 (параметры комбинируются)
+// Дополнительно: ?size=256, ?zoom=2, ?square=1, ?proxy=1 (параметры комбинируются)
 const EP = Q.get('ep') || 'auto';
 // ===============================================
 
@@ -65,12 +67,13 @@ const THREADS = self.crossOriginIsolated
   ? (+Q.get('threads') || Math.min(4, navigator.hardwareConcurrency || 1)) : 1;
 
 const st = { backend:'-', benchAll:'-', pre:0, inf:0, post:0, fps:0, maxScore:0, dims:'-', det:0, err:'', warn:'' };
-window.onerror = (m) => { st.err = String(m); renderHud(); };
-window.onunhandledrejection = (e) => { st.err = String(e.reason?.message || e.reason); renderHud(); };
 
+// ---------- HUD (обновляем не чаще 4 раз в секунду: textContent с pre-wrap дорогой) ----------
+let lastHud = 0;
 function renderHud() {
+  lastHud = performance.now();
   hud.textContent =
-    `ep:${st.backend} size:${S} fps:${st.fps.toFixed(1)} zoom:${CFG.zoom} sq:${CFG.square ? 1 : 0}\n` +
+    `ep:${st.backend} size:${S} fps:${st.fps.toFixed(1)} zoom:${CFG.zoom} sq:${CFG.square ? 1 : 0} px:${CFG.proxy ? 1 : 0}\n` +
     `pre:${st.pre.toFixed(1)} inf:${st.inf.toFixed(1)} post:${st.post.toFixed(1)} ms | ` +
     `gpu:${!!navigator.gpu} coi:${!!self.crossOriginIsolated}\n` +
     `замеры: ${st.benchAll}\n` +
@@ -78,6 +81,10 @@ function renderHud() {
     (st.warn ? `\nЗАМЕЧАНИЕ: ${st.warn}` : '') +
     (st.err ? `\nОШИБКА: ${st.err}` : '');
 }
+const hudTick = () => { if (performance.now() - lastHud > 250) renderHud(); };
+
+window.onerror = (m) => { st.err = String(m); renderHud(); };
+window.onunhandledrejection = (e) => { st.err = String(e.reason?.message || e.reason); renderHud(); };
 
 // ---------- Вспомогательное ----------
 const msg = (e) => String(e?.message ?? e);
@@ -86,13 +93,37 @@ const timeout = (p, ms, what) =>
   Promise.race([p, sleep(ms).then(() => { throw new Error(`${what}: таймаут ${ms / 1000} с`); })]);
 const dummy = (s) => new ort.Tensor('float32', new Float32Array(3 * s * s).fill(0.5), [1, 3, s, s]);
 
+// ---------- Ожидание нового кадра камеры ----------
+// Не обрабатываем один и тот же кадр дважды и не ждём лишнего, если свежий кадр уже есть.
+const hasRVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+let frameNo = 0, seenNo = 0, waiter = null;
+function startFrameWatch() {
+  if (!hasRVFC) return;
+  const onFrame = () => {
+    frameNo++;
+    if (waiter) { const w = waiter; waiter = null; w(); }
+    video.requestVideoFrameCallback(onFrame);
+  };
+  video.requestVideoFrameCallback(onFrame);
+}
+function nextFrame() {
+  if (!hasRVFC) return new Promise(r => requestAnimationFrame(() => r()));
+  if (frameNo !== seenNo) { seenNo = frameNo; return Promise.resolve(); }
+  return new Promise(res => {
+    const t = setTimeout(() => { waiter = null; seenNo = frameNo; res(); }, 150);
+    waiter = () => { clearTimeout(t); seenNo = frameNo; res(); };
+  });
+}
+
 // ---------- Размер входа и буферы препроцессинга ----------
-let S = 0, pc, pctx, input;
+let S = 0, pc, pctx;
+const bufs = [null, null];            // двойная буферизация: пока идёт инференс, готовим следующий кадр
 function setSize(s) {
   S = s;
   pc = document.createElement('canvas'); pc.width = pc.height = s;
   pctx = pc.getContext('2d', { willReadFrequently: true });
-  input = new Float32Array(3 * s * s);
+  bufs[0] = new Float32Array(3 * s * s);
+  bufs[1] = new Float32Array(3 * s * s);
 }
 
 // Подбираем размер, который принимает модель (?size=N имеет приоритет)
@@ -119,6 +150,7 @@ let session;
 async function loadModel() {
   ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
   ort.env.wasm.numThreads = THREADS;
+  ort.env.wasm.proxy = CFG.proxy;
 
   hud.textContent = 'Скачиваю модель...';
   const resp = await fetch(CFG.modelUrl);
@@ -169,18 +201,18 @@ function roi(vw, vh) {
 }
 
 // ---------- Препроцессинг (letterbox внутри области интереса) ----------
-function preprocess() {
+function preprocess(buf) {
   const vw = video.videoWidth, vh = video.videoHeight;
   const { sx, sy, cw, ch } = roi(vw, vh);
   const r = Math.min(S / cw, S / ch);
   const nw = Math.round(cw * r), nh = Math.round(ch * r);
   const dx = Math.floor((S - nw) / 2), dy = Math.floor((S - nh) / 2);
-  pctx.fillStyle = 'rgb(114,114,114)'; pctx.fillRect(0, 0, S, S);
+  if (nw < S || nh < S) { pctx.fillStyle = 'rgb(114,114,114)'; pctx.fillRect(0, 0, S, S); }
   pctx.drawImage(video, sx, sy, cw, ch, dx, dy, nw, nh);
   const px = pctx.getImageData(0, 0, S, S).data;
-  const A = S * S, K = 1 / 255;
+  const A = S * S, A2 = 2 * A, K = 1 / 255;
   for (let i = 0, j = 0; i < A; i++, j += 4) {
-    input[i] = px[j] * K; input[i + A] = px[j + 1] * K; input[i + 2 * A] = px[j + 2] * K;
+    buf[i] = px[j] * K; buf[i + A] = px[j + 1] * K; buf[i + A2] = px[j + 2] * K;
   }
   return { r, dx, dy, vw, vh, sx, sy };
 }
@@ -194,29 +226,41 @@ function iou(a, b) {
 }
 
 function postprocess(out, m) {
-  const d = out.dims, data = out.data;
-  st.dims = d.join('x');
-  let cand = [], maxScore = 0;
+  const d = out.dims, data = out.data, thr = CFG.scoreThr;
+  const ds = d.join('x'); if (st.dims !== ds) st.dims = ds;
+  const cand = []; let maxScore = 0;
 
   if (d.length === 3 && d[2] === 6) {
     // Экспорт с nms=True: [1, K, 6] = x1,y1,x2,y2,score,cls
     for (let i = 0; i < d[1]; i++) {
       const o = i * 6, s = data[o + 4];
       if (s > maxScore) maxScore = s;
-      if (s >= CFG.scoreThr) cand.push([data[o], data[o+1], data[o+2], data[o+3], s, data[o+5] | 0]);
+      if (s >= thr) cand.push([data[o], data[o+1], data[o+2], data[o+3], s, data[o+5] | 0]);
     }
   } else {
     // YOLOv8/11: [1, 4+nc, N] (или транспонированный [1, N, 4+nc])
-    let C = d[1], N = d[2], tr = false;
-    if (C > N) { [C, N] = [N, C]; tr = true; }
-    const get = tr ? (i, c) => data[i * C + c] : (i, c) => data[c * N + i];
-    for (let i = 0; i < N; i++) {
-      let best = 0, cls = 0;
-      for (let c = 4; c < C; c++) { const v = get(i, c); if (v > best) { best = v; cls = c - 4; } }
-      if (best > maxScore) maxScore = best;
-      if (best < CFG.scoreThr) continue;
-      const cx = get(i, 0), cy = get(i, 1), w = get(i, 2), h = get(i, 3);
-      cand.push([cx - w/2, cy - h/2, cx + w/2, cy + h/2, best, cls]);
+    let C = d[1], N = d[2];
+    if (C > N) {
+      [C, N] = [N, C];
+      for (let i = 0; i < N; i++) {
+        const b = i * C;
+        let best = 0, cls = 0;
+        for (let c = 4; c < C; c++) { const v = data[b + c]; if (v > best) { best = v; cls = c - 4; } }
+        if (best > maxScore) maxScore = best;
+        if (best < thr) continue;
+        const cx = data[b], cy = data[b+1], w = data[b+2], h = data[b+3];
+        cand.push([cx - w/2, cy - h/2, cx + w/2, cy + h/2, best, cls]);
+      }
+    } else {
+      const N2 = 2 * N, N3 = 3 * N;
+      for (let i = 0; i < N; i++) {
+        let best = 0, cls = 0;
+        for (let c = 4; c < C; c++) { const v = data[c * N + i]; if (v > best) { best = v; cls = c - 4; } }
+        if (best > maxScore) maxScore = best;
+        if (best < thr) continue;
+        const cx = data[i], cy = data[N + i], w = data[N2 + i], h = data[N3 + i];
+        cand.push([cx - w/2, cy - h/2, cx + w/2, cy + h/2, best, cls]);
+      }
     }
   }
   st.maxScore = maxScore;
@@ -262,30 +306,55 @@ function draw(dets) {
   }
 }
 
-// ---------- Главный цикл ----------
+// ---------- Главный цикл (конвейер) ----------
+// Пока модель считает кадр N, на главном потоке уже готовится кадр N+1.
+// Постпроцессинг и рисование выполняются сразу по готовности результата.
 async function loop() {
-  let last = performance.now();
   const inName = session.inputNames[0];
   const outName = session.outputNames[0];
+  const tens = bufs.map(b => new ort.Tensor('float32', b, [1, 3, S, S]));
+  let cur = 0, last = performance.now();
+
+  await nextFrame();
+  let meta = preprocess(bufs[cur]);
+
   while (true) {
-    if (document.hidden) { await sleep(300); last = performance.now(); continue; }
+    if (document.hidden) {
+      await sleep(300);
+      try { await nextFrame(); meta = preprocess(bufs[cur]); } catch (e) {}
+      last = performance.now();
+      continue;
+    }
     try {
-      if (video.videoWidth > 0 && video.readyState >= 2) {
-        const t0 = performance.now();
-        const meta = preprocess();
-        const t1 = performance.now();
-        const res = await session.run({ [inName]: new ort.Tensor('float32', input, [1, 3, S, S]) });
+      const m = meta, tRun = performance.now();
+
+      // 1) запускаем инференс текущего кадра
+      const done = session.run({ [inName]: tens[cur] }).then(res => {
         const t2 = performance.now();
-        const dets = postprocess(res[outName], meta);
+        const dets = postprocess(res[outName], m);
         draw(dets);
         const t3 = performance.now();
-        st.pre = t1 - t0; st.inf = t2 - t1; st.post = t3 - t2; st.det = dets.length;
+        st.inf = t2 - tRun; st.post = t3 - t2; st.det = dets.length;
         const f = 1000 / (t3 - last); last = t3;
         st.fps = st.fps ? 0.8 * st.fps + 0.2 * f : f;
-      }
-    } catch (e) { st.err = msg(e); }
-    renderHud();
-    await sleep(0);   // не ждём кадр экрана: сразу следующая итерация
+      });
+
+      // 2) пока он идёт — готовим следующий кадр в другой буфер
+      await nextFrame();
+      const nxt = cur ^ 1, t0 = performance.now();
+      const nextMeta = preprocess(bufs[nxt]);
+      st.pre = performance.now() - t0;
+
+      // 3) дожидаемся результата и переключаем буферы
+      await done;
+      cur = nxt; meta = nextMeta;
+      st.err = '';
+    } catch (e) {
+      st.err = msg(e);
+      await sleep(100);
+      try { await nextFrame(); meta = preprocess(bufs[cur]); } catch (_) {}
+    }
+    hudTick();
   }
 }
 
@@ -301,10 +370,13 @@ btn.onclick = async () => {
     video.srcObject = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: 'environment' },
                width:  { ideal: CFG.zoom > 1 ? 1280 : 640 },
-               height: { ideal: CFG.zoom > 1 ? 960  : 480 } },
+               height: { ideal: CFG.zoom > 1 ? 960  : 480 },
+               frameRate: { ideal: 30 } },
       audio: false
     });
     await video.play();
+    while (!video.videoWidth) await sleep(30);
+    startFrameWatch();
     await loadModel();
     renderHud();
     loop();
