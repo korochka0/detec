@@ -18,35 +18,37 @@
 <body>
 <video id="video" playsinline muted autoplay></video>
 <canvas id="overlay"></canvas>
-<div id="hud">Нажмите «Старт»</div>
-<button id="start">Старт</button>
+<div id="hud">Подготовка...</div>
+<button id="start" disabled>Подготовка...</button>
 
 <script>
 // ================== НАСТРОЙКИ ==================
 const Q = new URLSearchParams(location.search);
 const CFG = {
-  modelUrl: Q.get('m') || 'model.onnx?v=1',  // меняйте v=2, v=3... после замены модели (кэш)
-  inputSize: +(Q.get('s') || 320),           // должен совпадать с imgsz при экспорте
+  modelUrl: 'model.onnx?v=1',   // меняйте v=2, v=3... после замены модели (кэш)
+  inputSize: 320,               // если не совпадёт с моделью, размер определится автоматически
   scoreThr: 0.35,
   iouThr: 0.45,
-  goodEnoughMs: 60,                          // если бэкенд быстрее, перебор останавливается
-  labels: ['car', 'person'],                 // порядок как в data.yaml
+  // Порядок должен совпадать с names в data.yaml
+  labels: ['car', 'person'],
 };
-const FORCE_EP = Q.get('ep');                // webgpu | webgl | wasm | пусто = автоподбор
+// Бэкенд: auto = замерить все и взять самый быстрый.
+// Можно задать в адресе: ?ep=wasm, ?ep=webgpu, ?ep=webgl. Потоки: ?threads=1..4
+const EP = Q.get('ep') || 'auto';
 // ===============================================
 
-// Опционально: включение потоков wasm на GitHub Pages (?coi=1 и файл coi-sw.js рядом)
-(async () => {
-  if (Q.get('coi') && !self.crossOriginIsolated && 'serviceWorker' in navigator) {
-    try {
-      await navigator.serviceWorker.register('coi-sw.js');
-      await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller && !sessionStorage.getItem('coiTried')) {
-        sessionStorage.setItem('coiTried', '1');
-        location.reload();
-      }
-    } catch (e) { console.warn('coi sw:', e); }
-  }
+// ---------- Cross-origin isolation через sw.js (для потоков WASM) ----------
+const coiReady = (async () => {
+  if (self.crossOriginIsolated || !('serviceWorker' in navigator)) return;
+  try {
+    await navigator.serviceWorker.register('sw.js');
+    await Promise.race([navigator.serviceWorker.ready, new Promise(r => setTimeout(r, 4000))]);
+    if (!sessionStorage.getItem('coiTried')) {
+      sessionStorage.setItem('coiTried', '1');
+      location.reload();              // после перезагрузки страница станет изолированной
+      await new Promise(() => {});    // ждём перезагрузку
+    }
+  } catch (e) { /* sw.js нет или запрещён: работаем в один поток */ }
 })();
 
 const tg = window.Telegram?.WebApp; tg?.ready(); tg?.expand();
@@ -56,82 +58,107 @@ const octx = overlay.getContext('2d');
 const hud = document.getElementById('hud');
 const btn = document.getElementById('start');
 
-const S = CFG.inputSize;
-const st = { backend:'-', bench:0, pre:0, inf:0, post:0, fps:0, maxScore:0, dims:'-', det:0, err:'', warn:'', tried:'' };
+const THREADS = self.crossOriginIsolated
+  ? (+Q.get('threads') || Math.min(4, navigator.hardwareConcurrency || 1)) : 1;
+
+const st = { backend:'-', benchAll:'-', pre:0, inf:0, post:0, fps:0, maxScore:0, dims:'-', det:0, err:'', warn:'' };
 window.onerror = (m) => { st.err = String(m); renderHud(); };
 window.onunhandledrejection = (e) => { st.err = String(e.reason?.message || e.reason); renderHud(); };
 
 function renderHud() {
   hud.textContent =
-    `ep:${st.backend} bench:${st.bench.toFixed(1)}ms fps:${st.fps.toFixed(1)}\n` +
+    `ep:${st.backend} size:${S} fps:${st.fps.toFixed(1)}\n` +
     `pre:${st.pre.toFixed(1)} inf:${st.inf.toFixed(1)} post:${st.post.toFixed(1)} ms | ` +
     `gpu:${!!navigator.gpu} coi:${!!self.crossOriginIsolated}\n` +
-    `maxScore:${st.maxScore.toFixed(3)} dims:${st.dims} det:${st.det} size:${S}` +
-    (st.tried ? `\nзамеры: ${st.tried}` : '') +
+    `замеры: ${st.benchAll}\n` +
+    `maxScore:${st.maxScore.toFixed(3)} dims:${st.dims} det:${st.det}` +
     (st.warn ? `\nЗАМЕЧАНИЕ: ${st.warn}` : '') +
     (st.err ? `\nОШИБКА: ${st.err}` : '');
 }
 
-// ---------- Модель: автоподбор самого быстрого бэкенда ----------
-let session;
+// ---------- Вспомогательное ----------
+const msg = (e) => String(e?.message ?? e);
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const timeout = (p, ms, what) =>
+  Promise.race([p, sleep(ms).then(() => { throw new Error(`${what}: таймаут ${ms / 1000} с`); })]);
+const dummy = (s) => new ort.Tensor('float32', new Float32Array(3 * s * s).fill(0.5), [1, 3, s, s]);
 
-async function benchSession(sess) {
-  const name = sess.inputNames[0];
-  const t = new ort.Tensor('float32', new Float32Array(3 * S * S), [1, 3, S, S]);
-  await sess.run({ [name]: t });                 // прогрев (компиляция шейдеров)
-  const t0 = performance.now();
-  const N = 4;
-  for (let i = 0; i < N; i++) await sess.run({ [name]: t });
-  return (performance.now() - t0) / N;
+// ---------- Размер входа и буферы препроцессинга ----------
+let S = 0, pc, pctx, input;
+function setSize(s) {
+  S = s;
+  pc = document.createElement('canvas'); pc.width = pc.height = s;
+  pctx = pc.getContext('2d', { willReadFrequently: true });
+  input = new Float32Array(3 * s * s);
 }
 
+// Подбираем размер, который принимает модель (?size=N имеет приоритет)
+async function detectSize(sess) {
+  const sizes = [...new Set([+Q.get('size') || 0, CFG.inputSize, 320, 256, 224, 192, 160, 128, 416, 480, 640])]
+    .filter(Boolean);
+  let err;
+  for (const s of sizes) {
+    try { await sess.run({ [sess.inputNames[0]]: dummy(s) }); return s; } catch (e) { err = e; }
+  }
+  throw new Error('не подошёл ни один размер входа: ' + msg(err));
+}
+
+async function bench(sess) {
+  const feeds = { [sess.inputNames[0]]: dummy(S) };
+  await sess.run(feeds);                                   // прогрев (компиляция шейдеров)
+  const t0 = performance.now();
+  for (let i = 0; i < 3; i++) await sess.run(feeds);
+  return (performance.now() - t0) / 3;
+}
+
+// ---------- Модель: замеряем бэкенды и берём самый быстрый ----------
+let session;
 async function loadModel() {
   ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
-  ort.env.wasm.numThreads = self.crossOriginIsolated
-    ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+  ort.env.wasm.numThreads = THREADS;
 
   hud.textContent = 'Скачиваю модель...';
   const resp = await fetch(CFG.modelUrl);
-  if (!resp.ok) throw new Error(`model: HTTP ${resp.status}`);
-  const modelBuf = new Uint8Array(await resp.arrayBuffer());
+  if (!resp.ok) throw new Error(`${CFG.modelUrl}: HTTP ${resp.status}`);
+  const bytes = new Uint8Array(await resp.arrayBuffer());
 
-  const order = FORCE_EP
-    ? [FORCE_EP]
-    : [...(navigator.gpu ? ['webgpu'] : []), 'webgl', 'wasm'];
+  const eps = EP === 'auto' ? ['wasm', ...(navigator.gpu ? ['webgpu'] : []), 'webgl']
+            : EP === 'wasm' ? ['wasm'] : ['wasm', EP];
+  const name = (ep) => ep === 'wasm' ? `wasmx${THREADS}` : ep;
+  const ok = [], notes = [];
 
-  let best = null;
-  const tried = [], warns = [];
-  for (const ep of order) {
+  for (const ep of eps) {
     try {
-      hud.textContent = `Пробую ${ep}...\n${tried.join(' ')}`;
-      const s = await ort.InferenceSession.create(modelBuf,
-        { executionProviders: [ep], graphOptimizationLevel: 'all' });
-      const ms = await benchSession(s);
-      tried.push(`${ep}=${ms.toFixed(0)}ms`);
-      if (!best || ms < best.ms) {
-        if (best) { try { await best.s.release(); } catch (_) {} }
-        best = { ep, s, ms };
-      } else {
-        try { await s.release(); } catch (_) {}
-      }
-      if (ms <= CFG.goodEnoughMs) break;
-    } catch (e) {
-      warns.push(`${ep}: ${String(e.message || e).slice(0, 120)}`);
-    }
+      hud.textContent = `Проверяю ${name(ep)}...`;
+      const sess = await timeout(
+        ort.InferenceSession.create(bytes.slice(), { executionProviders: [ep], graphOptimizationLevel: 'all' }),
+        30000, ep);
+      if (!S) setSize(await detectSize(sess));
+      const ms = await bench(sess);
+      ok.push({ ep, sess, ms });
+    } catch (e) { notes.push(`${ep}: ${msg(e)}`.slice(0, 140)); }
   }
-  if (!best) throw new Error('Модель не загрузилась. ' + warns.join(' | '));
-  session = best.s;
-  st.backend = best.ep + (best.ep === 'wasm' ? `x${ort.env.wasm.numThreads}` : '');
-  st.bench = best.ms;
-  st.tried = tried.join(' ');
-  st.warn = warns.join(' | ');
+  if (!ok.length) throw new Error('Модель не запустилась. ' + notes.join(' | '));
+
+  const forced = EP !== 'auto' && ok.find(o => o.ep === EP);
+  const best = forced || ok.reduce((a, b) => (b.ms < a.ms ? b : a));
+  for (const o of ok) if (o !== best) { try { await o.sess.release(); } catch (e) {} }
+
+  session = best.sess;
+  st.backend = name(best.ep);
+  st.benchAll = ok.map(o => `${name(o.ep)} ${o.ms.toFixed(0)}мс`).join(', ');
+
+  if (best.ms > 85) {
+    let rec = Math.floor(S * Math.sqrt(70 / best.ms) / 32) * 32;
+    rec = Math.max(128, Math.min(rec, S - 32));
+    notes.unshift(`медленно для 10 fps, экспортируйте модель с imgsz=${rec}`);
+  }
+  if (!self.crossOriginIsolated)
+    notes.push('потоки выключены (coi:false): откройте в Chrome, sw.js должен лежать рядом с index.html');
+  st.warn = notes.join(' | ');
 }
 
 // ---------- Препроцессинг (letterbox) ----------
-const pc = document.createElement('canvas'); pc.width = pc.height = S;
-const pctx = pc.getContext('2d', { willReadFrequently: true });
-const input = new Float32Array(3 * S * S);
-
 function preprocess() {
   const vw = video.videoWidth, vh = video.videoHeight;
   const r = Math.min(S / vw, S / vh);
@@ -140,9 +167,9 @@ function preprocess() {
   pctx.fillStyle = 'rgb(114,114,114)'; pctx.fillRect(0, 0, S, S);
   pctx.drawImage(video, 0, 0, vw, vh, dx, dy, nw, nh);
   const px = pctx.getImageData(0, 0, S, S).data;
-  const A = S * S, k = 1 / 255;
+  const A = S * S, K = 1 / 255;
   for (let i = 0, j = 0; i < A; i++, j += 4) {
-    input[i] = px[j] * k; input[i + A] = px[j + 1] * k; input[i + 2 * A] = px[j + 2] * k;
+    input[i] = px[j] * K; input[i + A] = px[j + 1] * K; input[i + 2 * A] = px[j + 2] * K;
   }
   return { r, dx, dy, vw, vh };
 }
@@ -158,8 +185,7 @@ function iou(a, b) {
 function postprocess(out, m) {
   const d = out.dims, data = out.data;
   st.dims = d.join('x');
-  const cand = [];
-  let maxScore = 0;
+  let cand = [], maxScore = 0;
 
   if (d.length === 3 && d[2] === 6) {
     // Экспорт с nms=True: [1, K, 6] = x1,y1,x2,y2,score,cls
@@ -169,23 +195,16 @@ function postprocess(out, m) {
       if (s >= CFG.scoreThr) cand.push([data[o], data[o+1], data[o+2], data[o+3], s, data[o+5] | 0]);
     }
   } else {
-    // YOLOv8/11: [1, 4+nc, N] или транспонированный [1, N, 4+nc]
-    let C = d[1], N = d[2];
-    const tr = C > N;
-    if (tr) { const t = C; C = N; N = t; }
-    const sI = tr ? C : 1;       // шаг по анкору
-    const sC = tr ? 1 : N;       // шаг по каналу
-    const thr = CFG.scoreThr;
+    // YOLOv8/11: [1, 4+nc, N] (или транспонированный [1, N, 4+nc])
+    let C = d[1], N = d[2], tr = false;
+    if (C > N) { [C, N] = [N, C]; tr = true; }
+    const get = tr ? (i, c) => data[i * C + c] : (i, c) => data[c * N + i];
     for (let i = 0; i < N; i++) {
-      const base = i * sI;
       let best = 0, cls = 0;
-      for (let c = 4; c < C; c++) {
-        const v = data[base + c * sC];
-        if (v > best) { best = v; cls = c - 4; }
-      }
+      for (let c = 4; c < C; c++) { const v = get(i, c); if (v > best) { best = v; cls = c - 4; } }
       if (best > maxScore) maxScore = best;
-      if (best < thr) continue;
-      const cx = data[base], cy = data[base + sC], w = data[base + 2 * sC], h = data[base + 3 * sC];
+      if (best < CFG.scoreThr) continue;
+      const cx = get(i, 0), cy = get(i, 1), w = get(i, 2), h = get(i, 3);
       cand.push([cx - w/2, cy - h/2, cx + w/2, cy + h/2, best, cls]);
     }
   }
@@ -195,9 +214,7 @@ function postprocess(out, m) {
   cand.sort((a, b) => b[4] - a[4]);
   const keep = [];
   for (const c of cand) {
-    let ok = true;
-    for (const k of keep) { if (k[5] === c[5] && iou(k, c) >= CFG.iouThr) { ok = false; break; } }
-    if (ok) keep.push(c);
+    if (keep.every(k => k[5] !== c[5] || iou(k, c) < CFG.iouThr)) keep.push(c);
     if (keep.length >= 100) break;
   }
   // Из координат входа модели обратно в пиксели видео
@@ -225,14 +242,13 @@ function draw(dets) {
   }
 }
 
-// ---------- Главный цикл (без ожидания rAF) ----------
-const yieldNow = () => new Promise(r => setTimeout(r, 0));
-
+// ---------- Главный цикл ----------
 async function loop() {
+  let last = performance.now();
   const inName = session.inputNames[0];
   const outName = session.outputNames[0];
-  let last = performance.now(), lastHud = 0;
   while (true) {
+    if (document.hidden) { await sleep(300); last = performance.now(); continue; }
     try {
       if (video.videoWidth > 0 && video.readyState >= 2) {
         const t0 = performance.now();
@@ -244,16 +260,18 @@ async function loop() {
         draw(dets);
         const t3 = performance.now();
         st.pre = t1 - t0; st.inf = t2 - t1; st.post = t3 - t2; st.det = dets.length;
-        st.fps = st.fps ? 0.9 * st.fps + 0.1 * (1000 / (t3 - last)) : 1000 / (t3 - last);
-        last = t3;
-        if (t3 - lastHud > 250) { renderHud(); lastHud = t3; }
+        const f = 1000 / (t3 - last); last = t3;
+        st.fps = st.fps ? 0.8 * st.fps + 0.2 * f : f;
       }
-    } catch (e) { st.err = e.message; renderHud(); }
-    await yieldNow();
+    } catch (e) { st.err = msg(e); }
+    renderHud();
+    await sleep(0);   // не ждём кадр экрана: сразу следующая итерация
   }
 }
 
 // ---------- Старт по нажатию (нужно для iOS) ----------
+coiReady.then(() => { btn.disabled = false; btn.textContent = 'Старт'; hud.textContent = 'Нажмите «Старт»'; });
+
 btn.onclick = async () => {
   btn.remove();
   try {
@@ -261,14 +279,14 @@ btn.onclick = async () => {
       throw new Error('Камера недоступна: страница должна открываться по https://');
     hud.textContent = 'Запрашиваю камеру...';
     video.srcObject = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } },
       audio: false
     });
     await video.play();
     await loadModel();
     renderHud();
     loop();
-  } catch (e) { st.err = e.message; renderHud(); }
+  } catch (e) { st.err = msg(e); renderHud(); }
 };
 </script>
 </body>
